@@ -42,14 +42,6 @@ npm run dev
 1. Open any YouTube recipe video
 2. Click the 🍳 button → Extract → Find on Swiggy → Add to Cart
 
-## API Costs
-
-| Service | Cost |
-|---------|------|
-| Groq AI | FREE |
-| Swiggy MCP | FREE |
-| **Total** | **$0/recipe** |
-
 ## Tech Stack
 
 - **Chrome Extension** (Manifest V3) — UI layer
@@ -57,3 +49,6 @@ npm run dev
 - **Groq** (llama-3.3-70b) — Ingredient extraction
 - **mcp-remote** — OAuth + MCP protocol bridge
 - **Swiggy MCP** — Product search, cart management
+
+
+  
