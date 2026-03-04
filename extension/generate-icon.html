@@ -1,0 +1,294 @@
+// ═══════════════════════════════════════════════════════════════
+// FoodLens v2 — Background Service Worker
+// Groq API → Ingredient Extraction
+// Anthropic API + Swiggy MCP → Search & Add to Cart
+// ═══════════════════════════════════════════════════════════════
+
+const SWIGGY_MCP = {
+  type: "url",
+  url: "https://mcp.swiggy.com/im",
+  name: "SwiggyIM"
+};
+
+// ─── Message Router ────────────────────────────────────────
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  handleMessage(request)
+    .then(result => sendResponse({ success: true, data: result }))
+    .catch(err => sendResponse({ success: false, error: err.message }));
+  return true; // Keep channel open for async
+});
+
+async function handleMessage(request) {
+  switch (request.action) {
+    case "extractIngredients":
+      return extractIngredients(request.transcript);
+    case "getAddresses":
+      return getSwiggyAddresses();
+    case "searchProduct":
+      return searchSwiggyProduct(request.query, request.addressId);
+    case "addToCart":
+      return addToSwiggyCart(request.items, request.addressId);
+    case "getCart":
+      return getSwiggyCart();
+    default:
+      throw new Error("Unknown action: " + request.action);
+  }
+}
+
+// ─── Get Stored Keys ───────────────────────────────────────
+async function getKeys() {
+  const data = await chrome.storage.local.get(["groqApiKey", "anthropicApiKey"]);
+  if (!data.groqApiKey) throw new Error("Groq API key not set. Click extension icon to configure.");
+  if (!data.anthropicApiKey) throw new Error("Anthropic API key not set. Click extension icon to configure.");
+  return data;
+}
+
+// ═══════════════════════════════════════════════════════════
+// GROQ API — Fast Ingredient Extraction
+// ═══════════════════════════════════════════════════════════
+
+async function callGroq(messages, retries = 3) {
+  const { groqApiKey } = await getKeys();
+
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${groqApiKey}`
+        },
+        body: JSON.stringify({
+          model: "llama-3.3-70b-versatile",
+          messages: messages,
+          temperature: 0.1,
+          max_tokens: 4096,
+          response_format: { type: "json_object" }
+        })
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`Groq API ${res.status}: ${errBody}`);
+      }
+
+      const data = await res.json();
+      return data.choices[0].message.content;
+    } catch (err) {
+      if (attempt < retries - 1) {
+        await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function extractIngredients(transcript) {
+  if (!transcript || transcript.trim().length < 20) {
+    throw new Error("Transcript too short to extract ingredients");
+  }
+
+  const systemPrompt = `You are a culinary AI that extracts ingredients from recipe videos/transcripts.
+
+RULES:
+- Extract ALL ingredients mentioned
+- Normalize quantities to standard grocery units (g, kg, ml, L, pieces, tbsp, tsp, cups)
+- Add a "search_term" field optimized for searching on Swiggy Instamart (Indian grocery app)
+  - For spices: use brand-friendly terms like "red chilli powder" not "lal mirch"
+  - For vegetables: use common names like "onion" not "pyaaz"
+  - Keep search terms short: 2-4 words max
+- Categorize each ingredient
+- Mark essential vs optional ingredients
+
+Return ONLY this JSON structure:
+{
+  "recipe_name": "detected recipe name",
+  "servings": "number of servings if mentioned",
+  "ingredients": [
+    {
+      "name": "ingredient name",
+      "quantity": "amount with unit e.g. 200g, 2 cups, 1 tbsp",
+      "category": "one of: dairy, vegetables, fruits, spices, grains, protein, oils, pantry, condiments, other",
+      "search_term": "optimized Swiggy Instamart search query",
+      "essential": true or false
+    }
+  ]
+}`;
+
+  const raw = await callGroq([
+    { role: "system", content: systemPrompt },
+    { role: "user", content: `Extract ingredients from this recipe transcript:\n\n${transcript}` }
+  ]);
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed.ingredients || !Array.isArray(parsed.ingredients)) {
+      throw new Error("Invalid response structure");
+    }
+    return parsed;
+  } catch (e) {
+    // Try to fix common JSON issues
+    const cleaned = raw.replace(/```json\s*/g, "").replace(/```\s*/g, "").trim();
+    return JSON.parse(cleaned);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// ANTHROPIC API + SWIGGY MCP — Product Search & Cart
+// ═══════════════════════════════════════════════════════════
+
+async function callAnthropicWithMCP(userMessage, maxTokens = 3000) {
+  const { anthropicApiKey } = await getKeys();
+
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": anthropicApiKey,
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true"
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: maxTokens,
+      messages: [{ role: "user", content: userMessage }],
+      system: "You are a Swiggy Instamart shopping assistant. Use the MCP tools provided. When returning product data, return ONLY clean JSON with no markdown fences. Be precise and concise.",
+      mcp_servers: [SWIGGY_MCP]
+    })
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Anthropic API ${res.status}: ${errText}`);
+  }
+
+  const data = await res.json();
+
+  // Extract text and MCP tool results
+  const textBlocks = (data.content || [])
+    .filter(b => b.type === "text")
+    .map(b => b.text)
+    .join("\n");
+
+  const mcpResults = (data.content || [])
+    .filter(b => b.type === "mcp_tool_result")
+    .map(b => {
+      try {
+        return JSON.parse(b.content?.[0]?.text || "{}");
+      } catch {
+        return b.content?.[0]?.text || "";
+      }
+    });
+
+  return { text: textBlocks, mcpResults, raw: data.content };
+}
+
+// ─── Get Swiggy Addresses ──────────────────────────────────
+async function getSwiggyAddresses() {
+  const result = await callAnthropicWithMCP(
+    `Use the get_addresses tool to fetch my Swiggy delivery addresses. After getting them, return ONLY a JSON array like: [{"id": "...", "addressLine": "..."}]. No other text.`
+  );
+
+  // Try parsing from text
+  try {
+    const cleaned = result.text.replace(/```json\s*/g, "").replace(/```\s*/g, "").trim();
+    return JSON.parse(cleaned);
+  } catch {
+    // Try extracting from MCP results
+    if (result.mcpResults.length > 0) {
+      const addrData = result.mcpResults[0];
+      if (addrData?.data?.addresses) {
+        return addrData.data.addresses.map(a => ({
+          id: a.id,
+          addressLine: a.addressLine
+        }));
+      }
+    }
+    return [];
+  }
+}
+
+// ─── Search Swiggy Product ─────────────────────────────────
+async function searchSwiggyProduct(query, addressId) {
+  const result = await callAnthropicWithMCP(
+    `Search Swiggy Instamart for "${query}" using address ID "${addressId}" with the search_products tool.
+
+After getting results, return ONLY a JSON array of the top 5 RELEVANT products (filter out unrelated items). Each product should have:
+{"name": "...", "brand": "...", "price": number, "mrp": number, "spinId": "...", "quantity": "...", "imageUrl": "..."}
+
+Return ONLY the JSON array. No explanation.`,
+    4000
+  );
+
+  try {
+    const cleaned = result.text.replace(/```json\s*/g, "").replace(/```\s*/g, "").trim();
+    // Find the JSON array in the text
+    const jsonMatch = cleaned.match(/\[[\s\S]*\]/);
+    if (jsonMatch) {
+      return JSON.parse(jsonMatch[0]);
+    }
+    return JSON.parse(cleaned);
+  } catch {
+    // Fallback: parse MCP results directly
+    if (result.mcpResults.length > 0) {
+      const data = result.mcpResults[0];
+      if (data?.data?.products) {
+        return data.data.products.slice(0, 5).map(p => {
+          const v = p.variations?.[0] || {};
+          return {
+            name: p.displayName,
+            brand: p.brand,
+            price: v.price?.offerPrice || v.price?.mrp,
+            mrp: v.price?.mrp,
+            spinId: v.spinId,
+            quantity: v.quantityDescription,
+            imageUrl: v.imageUrl
+          };
+        });
+      }
+    }
+    return [];
+  }
+}
+
+// ─── Add to Swiggy Cart ────────────────────────────────────
+async function addToSwiggyCart(items, addressId) {
+  const itemsJson = JSON.stringify(items.map(i => ({
+    spinId: i.spinId,
+    quantity: i.quantity || 1
+  })));
+
+  const result = await callAnthropicWithMCP(
+    `Add these items to Swiggy Instamart cart using the update_cart tool.
+
+Address ID: "${addressId}"
+Items: ${itemsJson}
+
+Use the update_cart tool with selectedAddressId="${addressId}" and the items array above.
+After completion, return ONLY: {"success": true, "message": "X items added to cart"}`
+  );
+
+  try {
+    const cleaned = result.text.replace(/```json\s*/g, "").replace(/```\s*/g, "").trim();
+    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (jsonMatch) return JSON.parse(jsonMatch[0]);
+    return { success: true, message: result.text };
+  } catch {
+    return { success: true, message: result.text || "Cart updated" };
+  }
+}
+
+// ─── Get Cart ──────────────────────────────────────────────
+async function getSwiggyCart() {
+  const result = await callAnthropicWithMCP(
+    `Use the get_cart tool to fetch the current Swiggy Instamart cart. Return the result as JSON.`
+  );
+  try {
+    return JSON.parse(result.text.replace(/```json\s*/g, "").replace(/```\s*/g, "").trim());
+  } catch {
+    return result.mcpResults[0] || { message: result.text };
+  }
+}
+
+console.log("🍳 FoodLens background worker ready.");
